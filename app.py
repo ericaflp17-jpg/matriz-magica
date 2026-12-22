@@ -3,7 +3,7 @@ import io
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import Response, FileResponse
-from PIL import Image
+from PIL import Image, ImageFilter
 import pyembroidery
 
 app = FastAPI(title="Matriz Mágica - Engine PES", version="0.5.0")
@@ -114,7 +114,7 @@ def raster_to_pattern(img: Image.Image, width_cm: float, height_cm: float, color
     quant = canvas.quantize(palette=palette_img, dither=Image.Dither.NONE)
 
     # Smooth isolated color noise without converting palette indices to RGB.
-    quant = quant.filter(Image.Filter.ModeFilter(3))
+    quant = quant.filter(ImageFilter.ModeFilter(3))
     quant_pixels = quant.load()
     canvas_pixels = canvas.load()
 
