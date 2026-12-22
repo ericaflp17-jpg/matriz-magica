@@ -1,16 +1,20 @@
 from collections import deque
 import io
+import math
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import Response, FileResponse
 from PIL import Image, ImageFilter
 import pyembroidery
 
-app = FastAPI(title="Matriz Mágica - Engine PES", version="0.5.0")
+app = FastAPI(title="Matriz Mágica - Engine PES", version="0.6.0")
 
 MAX_CM = 10.0
 MAX_PIXELS = 16_000_000
+MAX_UPLOAD_BYTES = 12 * 1024 * 1024
+MAX_STITCHES = 250_000
 BACKGROUND_STEP_TOLERANCE = 22
+DEFAULT_STITCH_LENGTH_MM = 0.45
 
 
 @app.get("/")
@@ -19,11 +23,7 @@ def home():
 
 
 def _find_border_background(img: Image.Image) -> bytearray:
-    """Mark only pixels connected to the image border through smooth color changes.
-
-    This removes continuous outer backgrounds (including soft gradients) while
-    retaining enclosed white details such as foam, bubbles and highlights.
-    """
+    """Remove only background regions connected to the image border."""
     width, height = img.size
     pixels = list(img.getdata())
     background = bytearray(width * height)
@@ -46,18 +46,17 @@ def _find_border_background(img: Image.Image) -> bytearray:
         index = queue.popleft()
         x = index % width
         current = pixels[index]
-        neighbors = []
         if x > 0:
-            neighbors.append(index - 1)
+            neighbors = (index - 1, index - width if index >= width else -1,
+                         index + width if index + width < width * height else -1)
+        else:
+            neighbors = (index - width if index >= width else -1,
+                         index + width if index + width < width * height else -1)
         if x + 1 < width:
-            neighbors.append(index + 1)
-        if index >= width:
-            neighbors.append(index - width)
-        if index + width < width * height:
-            neighbors.append(index + width)
+            neighbors += (index + 1,)
 
         for neighbor in neighbors:
-            if background[neighbor]:
+            if neighbor < 0 or background[neighbor]:
                 continue
             candidate = pixels[neighbor]
             dr = current[0] - candidate[0]
@@ -70,12 +69,31 @@ def _find_border_background(img: Image.Image) -> bytearray:
     return background
 
 
-def raster_to_pattern(img: Image.Image, width_cm: float, height_cm: float, color_count: int, row_spacing_mm: float):
-    """Create a color-separated raster-fill PES pattern (experimental digitizer)."""
-    width_mm, height_mm = width_cm * 10.0, height_cm * 10.0
+def _nearest_palette_index(rgb, palette_values, color_count):
+    red, green, blue = rgb
+    return min(
+        range(color_count),
+        key=lambda i: (
+            (red - palette_values[i * 3]) ** 2
+            + (green - palette_values[i * 3 + 1]) ** 2
+            + (blue - palette_values[i * 3 + 2]) ** 2
+        )
+    )
 
-    # Five pixels per millimeter gives finer source sampling than the previous
-    # three-pixel grid while keeping the embroidery canvas within safe limits.
+
+def raster_to_pattern(
+    img: Image.Image,
+    width_cm: float,
+    height_cm: float,
+    color_count: int,
+    row_spacing_mm: float
+):
+    """Create an experimental PES pattern using diagonal fill scanlines.
+
+    This improves the stitch direction over the former horizontal raster fill,
+    but it is not a replacement for professional object-based digitizing.
+    """
+    width_mm, height_mm = width_cm * 10.0, height_cm * 10.0
     target_w = max(40, min(600, int(width_mm * 5)))
     target_h = max(40, min(600, int(height_mm * 5)))
 
@@ -90,8 +108,6 @@ def raster_to_pattern(img: Image.Image, width_cm: float, height_cm: float, color
     oy = (target_h - rgb_img.height) // 2
     canvas.paste(rgb_img, (ox, oy))
 
-    # Remove the border-connected background, not every white/near-white pixel.
-    # This preserves white foam, bubbles and highlights inside the illustration.
     background_mask = _find_border_background(canvas)
     source_pixels = list(canvas.getdata())
     foreground_pixels = [
@@ -101,10 +117,12 @@ def raster_to_pattern(img: Image.Image, width_cm: float, height_cm: float, color
     if not foreground_pixels:
         raise ValueError("Não foi possível identificar áreas coloridas no desenho.")
 
-    # Build the thread palette only from the illustration itself.
     sample = Image.new("RGB", (len(foreground_pixels), 1))
     sample.putdata(foreground_pixels)
-    sample_quant = sample.quantize(colors=color_count, method=Image.Quantize.MEDIANCUT)
+    sample_quant = sample.quantize(
+        colors=color_count,
+        method=Image.Quantize.MEDIANCUT
+    )
     raw_palette = sample_quant.getpalette()
     palette_values = raw_palette[:color_count * 3]
     palette_values.extend([0] * (768 - len(palette_values)))
@@ -112,90 +130,115 @@ def raster_to_pattern(img: Image.Image, width_cm: float, height_cm: float, color
     palette_img = Image.new("P", (1, 1))
     palette_img.putpalette(palette_values)
     quant = canvas.quantize(palette=palette_img, dither=Image.Dither.NONE)
-
-    # Smooth isolated color noise without converting palette indices to RGB.
     quant = quant.filter(ImageFilter.ModeFilter(3))
     quant_pixels = quant.load()
     canvas_pixels = canvas.load()
 
-    # Mode filtering can pull the background palette index one pixel inward
-    # along an edge. Reassign any such label to the nearest real thread color.
     for index, is_background in enumerate(background_mask):
         if is_background:
             continue
-        x = index % target_w
-        y = index // target_w
+        x, y = index % target_w, index // target_w
         if quant_pixels[x, y] >= color_count:
-            red, green, blue = canvas_pixels[x, y]
-            nearest = min(
-                range(color_count),
-                key=lambda palette_index: (
-                    (red - palette_values[palette_index * 3]) ** 2
-                    + (green - palette_values[palette_index * 3 + 1]) ** 2
-                    + (blue - palette_values[palette_index * 3 + 2]) ** 2
-                )
+            quant_pixels[x, y] = _nearest_palette_index(
+                canvas_pixels[x, y], palette_values, color_count
             )
-            quant_pixels[x, y] = nearest
 
-    foreground_indices = set()
-    for index, is_background in enumerate(background_mask):
-        if not is_background:
-            foreground_indices.add(quant_pixels[index % target_w, index // target_w])
+    foreground_indices = {
+        quant_pixels[index % target_w, index // target_w]
+        for index, is_background in enumerate(background_mask)
+        if not is_background
+    }
 
     pattern = pyembroidery.EmbPattern()
     pattern["name"] = "Matriz Magica"
     pattern["author"] = "Matriz Magica"
 
+    # Coordinates are in tenths of a millimeter, as expected by pyembroidery.
     sx = (width_mm * 10.0) / target_w
     sy = (height_mm * 10.0) / target_h
-    row_step = max(1, int(round((row_spacing_mm * 10.0) / sy)))
-    stitch_step = max(1, int(round((0.45 * 10.0) / sx)))
+    diagonal_pixel_mm10 = math.hypot(sx, sy)
+    stitch_step_px = max(
+        1, int(round((DEFAULT_STITCH_LENGTH_MM * 10.0) / diagonal_pixel_mm10))
+    )
+    average_pixel_mm10 = (sx + sy) / 2.0
+    diagonal_row_step = max(
+        1,
+        int(round((row_spacing_mm * 10.0 * math.sqrt(2)) / average_pixel_mm10))
+    )
 
+    stitch_total = 0
     for color_index in sorted(foreground_indices):
         rgb = tuple(palette_values[color_index * 3:color_index * 3 + 3])
         stitches = []
+        line_number = 0
 
-        for row_number, y in enumerate(range(0, target_h, row_step)):
+        # Each diagonal is y - x = offset. Alternating direction creates a
+        # more continuous fill texture and avoids the old horizontal banding.
+        for offset in range(-(target_w - 1), target_h, diagonal_row_step):
+            x_start = max(0, -offset)
+            x_end = min(target_w - 1, target_h - 1 - offset)
+            if x_start > x_end:
+                continue
+
             runs = []
-            x = 0
-            while x < target_w:
-                while x < target_w and (
+            x = x_start
+            while x <= x_end:
+                y = x + offset
+                while x <= x_end and (
                     background_mask[y * target_w + x]
                     or quant_pixels[x, y] != color_index
                 ):
                     x += 1
-                start = x
-                while x < target_w and (
-                    not background_mask[y * target_w + x]
-                    and quant_pixels[x, y] == color_index
-                ):
-                    x += 1
-                if x - start >= 2:
-                    runs.append((start, x - 1))
+                    y = x + offset
 
-            if row_number % 2:
+                run_start = x
+                while x <= x_end:
+                    y = x + offset
+                    if background_mask[y * target_w + x] or quant_pixels[x, y] != color_index:
+                        break
+                    x += 1
+
+                run_end = x - 1
+                if run_end - run_start >= 1:
+                    runs.append((run_start, run_end))
+
+            reverse_line = (line_number % 2) == 1
+            if reverse_line:
                 runs.reverse()
 
-            for start, end in runs:
-                xs = list(range(start, end + 1, stitch_step))
-                if not xs or xs[-1] != end:
-                    xs.append(end)
-                if row_number % 2:
-                    xs.reverse()
+            for run_start, run_end in runs:
+                if reverse_line:
+                    xs = list(range(run_end, run_start - 1, -stitch_step_px))
+                    if not xs or xs[-1] != run_start:
+                        xs.append(run_start)
+                else:
+                    xs = list(range(run_start, run_end + 1, stitch_step_px))
+                    if not xs or xs[-1] != run_end:
+                        xs.append(run_end)
 
+                first_x = xs[0]
+                first_y = first_x + offset
                 stitches.append((
-                    int(round((ox + xs[0]) * sx)),
-                    int(round((oy + y) * sy)),
+                    int(round((ox + first_x) * sx)),
+                    int(round((oy + first_y) * sy)),
                     pyembroidery.JUMP
                 ))
                 for stitch_x in xs:
+                    stitch_y = stitch_x + offset
                     stitches.append((
                         int(round((ox + stitch_x) * sx)),
-                        int(round((oy + y) * sy)),
+                        int(round((oy + stitch_y) * sy)),
                         pyembroidery.STITCH
                     ))
 
+            line_number += 1
+
         if stitches:
+            stitch_total += len(stitches)
+            if stitch_total > MAX_STITCHES:
+                raise ValueError(
+                    "O desenho gerou pontos demais. Reduza o tamanho ou use menos detalhes."
+                )
             color_hex = "#{:02X}{:02X}{:02X}".format(*rgb)
             pattern.add_block(stitches, color_hex)
 
@@ -212,16 +255,17 @@ def health():
         "ok": True,
         "app": "Matriz Mágica",
         "engine": "pyembroidery",
-        "version": "0.5.0"
+        "version": "0.6.0",
+        "fill": "diagonal-raster-experimental"
     }
 
 
 @app.post("/api/digitize")
 async def digitize(
     image: UploadFile = File(...),
-    width_cm: float = Form(8.0),
-    height_cm: float = Form(8.0),
-    colors: int = Form(8),
+    width_cm: float = Form(10.0),
+    height_cm: float = Form(10.0),
+    colors: int = Form(10),
     row_spacing_mm: float = Form(0.45)
 ):
     if not image.content_type or not image.content_type.startswith("image/"):
@@ -234,11 +278,11 @@ async def digitize(
         raise HTTPException(400, "Espaçamento fora do intervalo permitido.")
 
     raw = await image.read()
-    if len(raw) > 12 * 1024 * 1024:
+    if len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "Imagem muito grande. Limite: 12 MB.")
 
     try:
-        img = Image.open(io.BytesIO(raw))
+        img = Image.open(io.BytesIO(raw)).convert("RGBA")
         if img.width * img.height > MAX_PIXELS:
             raise HTTPException(413, "A resolução da imagem é muito alta.")
 
@@ -252,7 +296,10 @@ async def digitize(
         return Response(
             content=data,
             media_type="application/octet-stream",
-            headers={"Content-Disposition": 'attachment; filename="matriz-magica-brother-pe560l.pes"'}
+            headers={
+                "Content-Disposition":
+                    'attachment; filename="matriz-magica-brother-pe560l.pes"'
+            }
         )
     except HTTPException:
         raise
