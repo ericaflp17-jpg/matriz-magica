@@ -24,14 +24,37 @@ def home():
 
 
 def _find_border_background(img: Image.Image) -> bytearray:
-    """Marca somente regiões semelhantes conectadas à borda como fundo."""
+    """Remove o fundo externo usando a cor de referência da borda.
+
+    Compara cada pixel com a cor mediana da borda, e não com o pixel vizinho.
+    Isso impede que um caminho de pixels antialiasados/gradientes faça o
+    preenchimento 'vazar' progressivamente para dentro do desenho.
+    Só pixels semelhantes e conectados às bordas são classificados como fundo.
+    """
     width, height = img.size
-    pixels = list(img.getdata())
+    pixels = list(img.convert("RGB").getdata())
+
+    border = []
+    stride = max(1, (width + height) // 500)
+    border.extend(pixels[x] for x in range(0, width, stride))
+    border.extend(pixels[(height - 1) * width + x] for x in range(0, width, stride))
+    border.extend(pixels[y * width] for y in range(0, height, stride))
+    border.extend(pixels[y * width + width - 1] for y in range(0, height, stride))
+
+    channels = list(zip(*border))
+    reference = tuple(sorted(channel)[len(channel) // 2] for channel in channels)
+
     background = bytearray(width * height)
     queue = deque()
+    tolerance_sq = 38 ** 2
+
+    def is_background(index):
+        r, g, b = pixels[index]
+        dr, dg, db = r - reference[0], g - reference[1], b - reference[2]
+        return dr * dr + dg * dg + db * db <= tolerance_sq
 
     def seed(index):
-        if not background[index]:
+        if not background[index] and is_background(index):
             background[index] = 1
             queue.append(index)
 
@@ -42,33 +65,31 @@ def _find_border_background(img: Image.Image) -> bytearray:
         seed(y * width)
         seed(y * width + width - 1)
 
-    tolerance_sq = BACKGROUND_STEP_TOLERANCE ** 2
     while queue:
         index = queue.popleft()
         x = index % width
-        current = pixels[index]
-        neighbors = []
         if x > 0:
-            neighbors.append(index - 1)
-        if x + 1 < width:
-            neighbors.append(index + 1)
-        if index >= width:
-            neighbors.append(index - width)
-        if index + width < width * height:
-            neighbors.append(index + width)
-
-        for neighbor in neighbors:
-            if background[neighbor]:
-                continue
-            candidate = pixels[neighbor]
-            dr = current[0] - candidate[0]
-            dg = current[1] - candidate[1]
-            db = current[2] - candidate[2]
-            if dr * dr + dg * dg + db * db <= tolerance_sq:
+            neighbor = index - 1
+            if not background[neighbor] and is_background(neighbor):
                 background[neighbor] = 1
                 queue.append(neighbor)
-    return background
+        if x + 1 < width:
+            neighbor = index + 1
+            if not background[neighbor] and is_background(neighbor):
+                background[neighbor] = 1
+                queue.append(neighbor)
+        if index >= width:
+            neighbor = index - width
+            if not background[neighbor] and is_background(neighbor):
+                background[neighbor] = 1
+                queue.append(neighbor)
+        if index + width < width * height:
+            neighbor = index + width
+            if not background[neighbor] and is_background(neighbor):
+                background[neighbor] = 1
+                queue.append(neighbor)
 
+    return background
 
 def _nearest_palette_index(rgb, palette_values, color_count):
     red, green, blue = rgb
