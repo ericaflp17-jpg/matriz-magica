@@ -118,6 +118,25 @@ def raster_to_pattern(img: Image.Image, width_cm: float, height_cm: float, color
     quant_pixels = quant.load()
     canvas_pixels = canvas.load()
 
+    # Mode filtering can pull the background palette index one pixel inward
+    # along an edge. Reassign any such label to the nearest real thread color.
+    for index, is_background in enumerate(background_mask):
+        if is_background:
+            continue
+        x = index % target_w
+        y = index // target_w
+        if quant_pixels[x, y] >= color_count:
+            red, green, blue = canvas_pixels[x, y]
+            nearest = min(
+                range(color_count),
+                key=lambda palette_index: (
+                    (red - palette_values[palette_index * 3]) ** 2
+                    + (green - palette_values[palette_index * 3 + 1]) ** 2
+                    + (blue - palette_values[palette_index * 3 + 2]) ** 2
+                )
+            )
+            quant_pixels[x, y] = nearest
+
     foreground_indices = set()
     for index, is_background in enumerate(background_mask):
         if not is_background:
