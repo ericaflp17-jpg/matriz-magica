@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 import pyembroidery
 
-app = FastAPI(title="Matriz Mágica - Engine PES", version="0.9.0")
+app = FastAPI(title="Matriz Mágica - Engine PES", version="0.9.1")
 
 MAX_CM = 10.0
 MAX_PIXELS = 16_000_000
@@ -217,14 +217,14 @@ def raster_to_pattern(
             contours, _ = cv2.findContours(
                 component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
             )
-            if not contours:
+            if len(contours) == 0:
                 continue
             contour = max(contours, key=cv2.contourArea).reshape(-1, 2)
             components.append((area, component, contour))
         if components:
             components_by_color[color_index] = components
 
-    if not components_by_color:
+    if len(components_by_color) == 0:
         raise ValueError("Não foi possível separar objetos para o bordado.")
 
     # Uma única sequência/bloco por cor: cada objeto separado começa com
@@ -359,7 +359,7 @@ def health():
         "ok": True,
         "app": "Matriz Mágica",
         "engine": "pyembroidery",
-        "version": "0.9.0",
+        "version": "0.9.1",
         "fill": "oriented-object-fill-with-contours"
     }
 
