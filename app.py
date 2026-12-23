@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 import pyembroidery
 
-app = FastAPI(title="Matriz Mágica - Engine PES", version="0.9.2")
+app = FastAPI(title="Matriz Mágica - Engine PES", version="0.9.3")
 
 MAX_CM = 10.0
 MAX_PIXELS = 16_000_000
@@ -133,8 +133,8 @@ def raster_to_pattern(
     digitalização profissional por objetos, satin, underlay ou compensação.
     """
     width_mm, height_mm = width_cm * 10.0, height_cm * 10.0
-    target_w = max(80, min(600, int(width_mm * 5)))
-    target_h = max(80, min(600, int(height_mm * 5)))
+    target_w = max(80, min(400, int(width_mm * 4)))
+    target_h = max(80, min(400, int(height_mm * 4)))
 
     rgba = img.convert("RGBA")
     white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
@@ -198,7 +198,7 @@ def raster_to_pattern(
     contour_step_px = max(1, int(round(0.8 * 10.0 / min(sx, sy))))
 
     total_commands = 0
-    min_component_area = max(5, int(round(0.025 * 10.0 / sx * 0.025 * 10.0 / sy)))
+    min_component_area = max(12, int(round(0.10 * 10.0 / sx * 0.10 * 10.0 / sy)))
     components_by_color = {}
 
     # Converte os índices quantizados e o fundo uma única vez. A versão
@@ -245,6 +245,24 @@ def raster_to_pattern(
 
     if len(components_by_color) == 0:
         raise ValueError("Não foi possível separar objetos para o bordado.")
+
+    # Limite de segurança: imagens com ruído/antialias podem gerar centenas
+    # de micro-regiões. Mantém as maiores para que a geração termine no plano
+    # gratuito do servidor, em vez de ficar processando indefinidamente.
+    ranked = sorted(
+        (
+            (area, color_index, component, contour)
+            for color_index, items in components_by_color.items()
+            for area, component, contour in items
+        ),
+        key=lambda item: item[0],
+        reverse=True
+    )[:160]
+    components_by_color = {}
+    for area, color_index, component, contour in ranked:
+        components_by_color.setdefault(color_index, []).append(
+            (area, component, contour)
+        )
 
     # Uma única sequência/bloco por cor: cada objeto separado começa com
     # JUMP, mas não cria uma nova troca de linha. Isso mantém as trocas de
@@ -378,7 +396,7 @@ def health():
         "ok": True,
         "app": "Matriz Mágica",
         "engine": "pyembroidery",
-        "version": "0.9.2",
+        "version": "0.9.3",
         "fill": "oriented-object-fill-with-contours"
     }
 
