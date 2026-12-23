@@ -249,7 +249,9 @@ def raster_to_pattern(
             if len(points) >= 5:
                 ellipse = cv2.fitEllipse(points.reshape(-1, 1, 2))
                 angle = float(ellipse[2])
-                if ellipse[1][0] < ellipse[1][1]:
+                ellipse_width = float(ellipse[1][0])
+                ellipse_height = float(ellipse[1][1])
+                if ellipse_width < ellipse_height:
                     angle += 90.0
             else:
                 angle = 0.0
