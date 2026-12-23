@@ -346,7 +346,7 @@ def raster_to_pattern(
                 "#{:02X}{:02X}{:02X}".format(*rgb)
             )
 
-    if not pattern.stitches:
+    if len(pattern.stitches) == 0:
         raise ValueError("Não foi possível gerar pontos. Tente outra ilustração.")
 
     pattern.move_center_to_origin()
