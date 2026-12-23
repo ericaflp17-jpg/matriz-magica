@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 import pyembroidery
 
-app = FastAPI(title="Matriz Mágica - Engine PES", version="0.9.1")
+app = FastAPI(title="Matriz Mágica - Engine PES", version="0.9.2")
 
 MAX_CM = 10.0
 MAX_PIXELS = 16_000_000
@@ -378,7 +378,7 @@ def health():
         "ok": True,
         "app": "Matriz Mágica",
         "engine": "pyembroidery",
-        "version": "0.9.1",
+        "version": "0.9.2",
         "fill": "oriented-object-fill-with-contours"
     }
 
