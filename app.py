@@ -5,9 +5,11 @@ import math
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import Response, FileResponse
 from PIL import Image, ImageFilter
+import cv2
+import numpy as np
 import pyembroidery
 
-app = FastAPI(title="Matriz Mágica - Engine PES", version="0.7.0")
+app = FastAPI(title="Matriz Mágica - Engine PES", version="0.8.0")
 
 MAX_CM = 10.0
 MAX_PIXELS = 16_000_000
@@ -181,78 +183,115 @@ def raster_to_pattern(
                 canvas_pixels[x, y], palette_values, color_count
             )
 
-    # Fundo conectado à borda nunca recebe pontos; áreas claras fechadas
-    # (espuma, bolhas e brilhos) continuam elegíveis para bordado.
-    color_masks = {}
-    for color_index in range(color_count):
-        mask = bytearray(target_w * target_h)
-        count = 0
-        for index, is_bg in enumerate(background_mask):
-            if not is_bg and quant_pixels[index % target_w, index // target_w] == color_index:
-                mask[index] = 1
-                count += 1
-        if count >= 4:
-            color_masks[color_index] = mask
-
-    if not color_masks:
-        raise ValueError("Não foi possível separar cores para o bordado.")
-
+    # Segmenta cada cor em objetos conectados. Cada objeto recebe seu
+    # próprio preenchimento e contorno; não tratamos a imagem como uma única
+    # faixa raster contínua.
     pattern = pyembroidery.EmbPattern()
     pattern["name"] = "Matriz Magica"
     pattern["author"] = "Matriz Magica"
 
-    # Coordenadas pyembroidery: décimos de milímetro.
     sx = (width_mm * 10.0) / target_w
     sy = (height_mm * 10.0) / target_h
     row_step = max(1, int(round((row_spacing_mm * 10.0) / sy)))
     stitch_step = max(1, int(round((MAX_STITCH_LENGTH_MM * 10.0) / sx)))
-    min_run_px = max(1, int(round(MIN_RUN_LENGTH_MM * 10.0 / sx)))
+    min_run_px = max(2, int(round(MIN_RUN_LENGTH_MM * 10.0 / sx)))
+    contour_step_px = max(1, int(round(0.8 * 10.0 / min(sx, sy))))
 
     total_commands = 0
-    # Maior área primeiro reduz deslocamentos grandes entre cores pequenas.
-    ordered_colors = sorted(color_masks, key=lambda c: sum(color_masks[c]), reverse=True)
+    min_component_area = max(5, int(round(0.025 * 10.0 / sx * 0.025 * 10.0 / sy)))
+    components_by_color = {}
 
-    for color_index in ordered_colors:
-        mask = color_masks[color_index]
-        stitches = []
-        row_number = 0
-        for y in range(0, target_h, row_step):
-            runs = _runs_for_row(mask, y, target_w)
-            reverse = (row_number % 2) == 1
-            if reverse:
-                runs.reverse()
+    for color_index in range(color_count):
+        mask = np.zeros((target_h, target_w), dtype=np.uint8)
+        for index, is_bg in enumerate(background_mask):
+            if not is_bg and quant_pixels[index % target_w, index // target_w] == color_index:
+                mask[index // target_w, index % target_w] = 255
 
-            for start, end in runs:
-                if end - start + 1 < min_run_px:
-                    continue
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        components = []
+        for label in range(1, count):
+            area = int(stats[label, cv2.CC_STAT_AREA])
+            if area < min_component_area:
+                continue
+            component = np.where(labels == label, 255, 0).astype(np.uint8)
+            contours, _ = cv2.findContours(
+                component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+            )
+            if not contours:
+                continue
+            contour = max(contours, key=cv2.contourArea).reshape(-1, 2)
+            components.append((area, component, contour))
+        if components:
+            components_by_color[color_index] = components
+
+    if not components_by_color:
+        raise ValueError("Não foi possível separar objetos para o bordado.")
+
+    # Cores maiores primeiro; dentro de cada cor, objetos maiores primeiro.
+    for color_index in sorted(
+        components_by_color,
+        key=lambda c: sum(item[0] for item in components_by_color[c]),
+        reverse=True
+    ):
+        rgb = tuple(palette_values[color_index * 3:color_index * 3 + 3])
+        for area, component, contour in sorted(
+            components_by_color[color_index], key=lambda item: item[0], reverse=True
+        ):
+            stitches = []
+            row_number = 0
+            for y in range(0, target_h, row_step):
+                row = component[y, :]
+                runs = _runs_for_row(row, 0, target_w)
+                reverse = (row_number % 2) == 1
                 if reverse:
-                    xs = list(range(end, start, -stitch_step))
-                    if not xs or xs[-1] != start:
-                        xs.append(start)
-                else:
-                    xs = list(range(start, end, stitch_step))
-                    if not xs or xs[-1] != end:
-                        xs.append(end)
+                    runs.reverse()
+                for start, end in runs:
+                    if end - start + 1 < min_run_px:
+                        continue
+                    if reverse:
+                        xs = list(range(end, start, -stitch_step))
+                        if not xs or xs[-1] != start:
+                            xs.append(start)
+                    else:
+                        xs = list(range(start, end + 1, stitch_step))
+                        if not xs or xs[-1] != end:
+                            xs.append(end)
+                    for stitch_x in xs:
+                        stitches.append((
+                            int(round((ox + stitch_x) * sx)),
+                            int(round((oy + y) * sy)),
+                            pyembroidery.STITCH
+                        ))
+                row_number += 1
 
-                first_x = xs[0]
-                first_point = (int(round((ox + first_x) * sx)), int(round((oy + y) * sy)))
-                stitches.append((first_point[0], first_point[1], pyembroidery.JUMP))
-                for stitch_x in xs:
+            # Contorno independente para recuperar a leitura visual das formas.
+            perimeter = contour[::contour_step_px]
+            if len(perimeter) >= 3:
+                first = perimeter[0]
+                stitches.append((
+                    int(round((ox + int(first[0])) * sx)),
+                    int(round((oy + int(first[1])) * sy)),
+                    pyembroidery.JUMP
+                ))
+                for point in perimeter[1:]:
                     stitches.append((
-                        int(round((ox + stitch_x) * sx)),
-                        int(round((oy + y) * sy)),
+                        int(round((ox + int(point[0])) * sx)),
+                        int(round((oy + int(point[1])) * sy)),
                         pyembroidery.STITCH
                     ))
-            row_number += 1
+                stitches.append((
+                    int(round((ox + int(first[0])) * sx)),
+                    int(round((oy + int(first[1])) * sy)),
+                    pyembroidery.STITCH
+                ))
 
-        if stitches:
-            total_commands += len(stitches)
-            if total_commands > MAX_STITCHES:
-                raise ValueError(
-                    "A matriz ficou muito complexa. Reduza o tamanho ou a quantidade de cores."
-                )
-            rgb = tuple(palette_values[color_index * 3:color_index * 3 + 3])
-            pattern.add_block(stitches, "#{:02X}{:02X}{:02X}".format(*rgb))
+            if stitches:
+                total_commands += len(stitches)
+                if total_commands > MAX_STITCHES:
+                    raise ValueError(
+                        "A matriz ficou muito complexa. Reduza o tamanho ou as cores."
+                    )
+                pattern.add_block(stitches, "#{:02X}{:02X}{:02X}".format(*rgb))
 
     if not pattern.stitches:
         raise ValueError("Não foi possível gerar pontos. Tente outra ilustração.")
@@ -267,8 +306,8 @@ def health():
         "ok": True,
         "app": "Matriz Mágica",
         "engine": "pyembroidery",
-        "version": "0.7.0",
-        "fill": "horizontal-zigzag-raster"
+        "version": "0.8.0",
+        "fill": "segmented-objects-with-contours"
     }
 
 
