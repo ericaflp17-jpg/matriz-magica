@@ -2,8 +2,10 @@
 
 Aplicativo web móvel experimental para criar matrizes PES para Brother PE560L.
 
-## Versão 0.7
-- Preenchimento raster horizontal com sentido alternado entre linhas.
+## Versão 0.8 (experimental)
+- Segmentação de cada cor em objetos conectados.
+- Preenchimento individual por objeto e contorno independente para recuperar a leitura das formas.
+- Remoção de pequenos componentes isolados abaixo do limite mínimo.
 - Comprimento máximo de ponto de preenchimento limitado a 2,5 mm.
 - Espaçamento de preenchimento ajustável.
 - Remoção de fundo somente quando conectado às bordas.
