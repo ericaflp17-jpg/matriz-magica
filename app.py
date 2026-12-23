@@ -106,14 +106,14 @@ def _nearest_palette_index(rgb, palette_values, color_count):
 
 
 def _runs_for_row(mask, y, width):
-    """Retorna segmentos contínuos de pixels ativos numa linha."""
+    """Retorna segmentos contínuos de pixels ativos numa linha 2D do OpenCV."""
     runs = []
     x = 0
     while x < width:
-        while x < width and not mask[y * width + x]:
+        while x < width and mask[y, x] == 0:
             x += 1
         start = x
-        while x < width and mask[y * width + x]:
+        while x < width and mask[y, x] != 0:
             x += 1
         if x > start:
             runs.append((start, x - 1))
