@@ -201,11 +201,18 @@ def raster_to_pattern(
     min_component_area = max(5, int(round(0.025 * 10.0 / sx * 0.025 * 10.0 / sy)))
     components_by_color = {}
 
+    # Converte os índices quantizados e o fundo uma única vez. A versão
+    # anterior fazia um laço Python sobre todos os pixels para cada cor.
+    quant_array = np.asarray(quant, dtype=np.uint8)
+    foreground_array = (
+        np.frombuffer(background_mask, dtype=np.uint8)
+        .reshape((target_h, target_w)) == 0
+    )
+
     for color_index in range(color_count):
-        mask = np.zeros((target_h, target_w), dtype=np.uint8)
-        for index, is_bg in enumerate(background_mask):
-            if not is_bg and quant_pixels[index % target_w, index // target_w] == color_index:
-                mask[index // target_w, index % target_w] = 255
+        mask = (
+            (quant_array == color_index) & foreground_array
+        ).astype(np.uint8) * 255
 
         count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
         components = []
@@ -213,13 +220,25 @@ def raster_to_pattern(
             area = int(stats[label, cv2.CC_STAT_AREA])
             if area < min_component_area:
                 continue
-            component = np.where(labels == label, 255, 0).astype(np.uint8)
+
+            # Recorta a região de interesse antes de extrair o contorno,
+            # evitando comparar a imagem inteira para cada pequeno objeto.
+            left = int(stats[label, cv2.CC_STAT_LEFT])
+            top = int(stats[label, cv2.CC_STAT_TOP])
+            box_w = int(stats[label, cv2.CC_STAT_WIDTH])
+            box_h = int(stats[label, cv2.CC_STAT_HEIGHT])
+            roi_labels = labels[top:top + box_h, left:left + box_w]
+            roi_component = (roi_labels == label).astype(np.uint8) * 255
             contours, _ = cv2.findContours(
-                component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                roi_component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
             )
             if len(contours) == 0:
                 continue
-            contour = max(contours, key=cv2.contourArea).reshape(-1, 2)
+
+            local_contour = max(contours, key=cv2.contourArea).reshape(-1, 2)
+            contour = local_contour + np.array([left, top], dtype=np.int32)
+            component = np.zeros((target_h, target_w), dtype=np.uint8)
+            component[top:top + box_h, left:left + box_w] = roi_component
             components.append((area, component, contour))
         if components:
             components_by_color[color_index] = components
