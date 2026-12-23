@@ -227,17 +227,21 @@ def raster_to_pattern(
     if not components_by_color:
         raise ValueError("Não foi possível separar objetos para o bordado.")
 
-    # Cores maiores primeiro; dentro de cada cor, objetos maiores primeiro.
+    # Uma única sequência/bloco por cor: cada objeto separado começa com
+    # JUMP, mas não cria uma nova troca de linha. Isso mantém as trocas de
+    # cor dentro do limite PES (máximo de 255) mesmo com muitos componentes.
     for color_index in sorted(
         components_by_color,
         key=lambda c: sum(item[0] for item in components_by_color[c]),
         reverse=True
     ):
         rgb = tuple(palette_values[color_index * 3:color_index * 3 + 3])
+        color_stitches = []
+
         for area, component, contour in sorted(
             components_by_color[color_index], key=lambda item: item[0], reverse=True
         ):
-            stitches = []
+            component_stitches = []
             row_number = 0
             for y in range(0, target_h, row_step):
                 row = component[y, :]
@@ -245,53 +249,65 @@ def raster_to_pattern(
                 reverse = (row_number % 2) == 1
                 if reverse:
                     runs.reverse()
-                for start, end in runs:
-                    if end - start + 1 < min_run_px:
+                for start_x, end_x in runs:
+                    if end_x - start_x + 1 < min_run_px:
                         continue
                     if reverse:
-                        xs = list(range(end, start, -stitch_step))
-                        if not xs or xs[-1] != start:
-                            xs.append(start)
+                        xs = list(range(end_x, start_x, -stitch_step))
+                        if not xs or xs[-1] != start_x:
+                            xs.append(start_x)
                     else:
-                        xs = list(range(start, end + 1, stitch_step))
-                        if not xs or xs[-1] != end:
-                            xs.append(end)
-                    for stitch_x in xs:
-                        stitches.append((
-                            int(round((ox + stitch_x) * sx)),
+                        xs = list(range(start_x, end_x + 1, stitch_step))
+                        if not xs or xs[-1] != end_x:
+                            xs.append(end_x)
+                    if xs:
+                        component_stitches.append((
+                            int(round((ox + xs[0]) * sx)),
                             int(round((oy + y) * sy)),
-                            pyembroidery.STITCH
+                            pyembroidery.JUMP
                         ))
+                        for stitch_x in xs:
+                            component_stitches.append((
+                                int(round((ox + stitch_x) * sx)),
+                                int(round((oy + y) * sy)),
+                                pyembroidery.STITCH
+                            ))
                 row_number += 1
 
             # Contorno independente para recuperar a leitura visual das formas.
             perimeter = contour[::contour_step_px]
             if len(perimeter) >= 3:
                 first = perimeter[0]
-                stitches.append((
+                component_stitches.append((
                     int(round((ox + int(first[0])) * sx)),
                     int(round((oy + int(first[1])) * sy)),
                     pyembroidery.JUMP
                 ))
                 for point in perimeter[1:]:
-                    stitches.append((
+                    component_stitches.append((
                         int(round((ox + int(point[0])) * sx)),
                         int(round((oy + int(point[1])) * sy)),
                         pyembroidery.STITCH
                     ))
-                stitches.append((
+                component_stitches.append((
                     int(round((ox + int(first[0])) * sx)),
                     int(round((oy + int(first[1])) * sy)),
                     pyembroidery.STITCH
                 ))
 
-            if stitches:
-                total_commands += len(stitches)
-                if total_commands > MAX_STITCHES:
-                    raise ValueError(
-                        "A matriz ficou muito complexa. Reduza o tamanho ou as cores."
-                    )
-                pattern.add_block(stitches, "#{:02X}{:02X}{:02X}".format(*rgb))
+            if component_stitches:
+                color_stitches.extend(component_stitches)
+
+        if color_stitches:
+            total_commands += len(color_stitches)
+            if total_commands > MAX_STITCHES:
+                raise ValueError(
+                    "A matriz ficou muito complexa. Reduza o tamanho ou as cores."
+                )
+            pattern.add_block(
+                color_stitches,
+                "#{:02X}{:02X}{:02X}".format(*rgb)
+            )
 
     if not pattern.stitches:
         raise ValueError("Não foi possível gerar pontos. Tente outra ilustração.")
