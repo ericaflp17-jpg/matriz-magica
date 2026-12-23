@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 import pyembroidery
 
-app = FastAPI(title="Matriz Mágica - Engine PES", version="0.8.0")
+app = FastAPI(title="Matriz Mágica - Engine PES", version="0.9.0")
 
 MAX_CM = 10.0
 MAX_PIXELS = 16_000_000
@@ -242,10 +242,29 @@ def raster_to_pattern(
             components_by_color[color_index], key=lambda item: item[0], reverse=True
         ):
             component_stitches = []
+
+            # Estima a orientação dominante do objeto e gira sua máscara
+            # para que as linhas de preenchimento acompanhem seu eixo maior.
+            points = contour.astype(np.float32)
+            if len(points) >= 5:
+                ellipse = cv2.fitEllipse(points.reshape(-1, 1, 2))
+                angle = float(ellipse[2])
+                if ellipse[1][0] < ellipse[1][1]:
+                    angle += 90.0
+            else:
+                angle = 0.0
+
+            center = tuple(np.mean(points, axis=0).tolist())
+            rotation = cv2.getRotationMatrix2D(center, angle, 1.0)
+            rotated = cv2.warpAffine(
+                component, rotation, (target_w, target_h),
+                flags=cv2.INTER_NEAREST, borderValue=0
+            )
+            inverse_rotation = cv2.invertAffineTransform(rotation)
+
             row_number = 0
             for y in range(0, target_h, row_step):
-                row = component[y, :]
-                runs = _runs_for_row(row, 0, target_w)
+                runs = _runs_for_row(rotated, y, target_w)
                 reverse = (row_number % 2) == 1
                 if reverse:
                     runs.reverse()
@@ -260,18 +279,34 @@ def raster_to_pattern(
                         xs = list(range(start_x, end_x + 1, stitch_step))
                         if not xs or xs[-1] != end_x:
                             xs.append(end_x)
-                    if xs:
+
+                    if not xs:
+                        continue
+                    rotated_points = np.array(
+                        [[x, y, 1.0] for x in xs], dtype=np.float32
+                    )
+                    original_points = rotated_points @ inverse_rotation.T
+                    valid_points = []
+                    for px, py in original_points:
+                        px_i = int(round(float(px)))
+                        py_i = int(round(float(py)))
+                        if 0 <= px_i < target_w and 0 <= py_i < target_h:
+                            valid_points.append((px_i, py_i))
+                    if len(valid_points) < 2:
+                        continue
+
+                    first_x, first_y = valid_points[0]
+                    component_stitches.append((
+                        int(round((ox + first_x) * sx)),
+                        int(round((oy + first_y) * sy)),
+                        pyembroidery.JUMP
+                    ))
+                    for stitch_x, stitch_y in valid_points:
                         component_stitches.append((
-                            int(round((ox + xs[0]) * sx)),
-                            int(round((oy + y) * sy)),
-                            pyembroidery.JUMP
+                            int(round((ox + stitch_x) * sx)),
+                            int(round((oy + stitch_y) * sy)),
+                            pyembroidery.STITCH
                         ))
-                        for stitch_x in xs:
-                            component_stitches.append((
-                                int(round((ox + stitch_x) * sx)),
-                                int(round((oy + y) * sy)),
-                                pyembroidery.STITCH
-                            ))
                 row_number += 1
 
             # Contorno independente para recuperar a leitura visual das formas.
@@ -322,8 +357,8 @@ def health():
         "ok": True,
         "app": "Matriz Mágica",
         "engine": "pyembroidery",
-        "version": "0.8.0",
-        "fill": "segmented-objects-with-contours"
+        "version": "0.9.0",
+        "fill": "oriented-object-fill-with-contours"
     }
 
 
