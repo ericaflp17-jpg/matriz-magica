@@ -24,6 +24,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var spacingInput: EditText
     private lateinit var outline: CheckBox
     private lateinit var generateButton: Button
+    private lateinit var saveButton: Button
 
     private val pickImage = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         selectedImage = uri
@@ -84,6 +85,12 @@ class MainActivity : ComponentActivity() {
             )
         }
         root.addView(preview)
+        saveButton = Button(this).apply {
+            text = "Salvar arquivo PES"
+            isEnabled = false
+            setOnClickListener { savePes.launch("matriz-magica.pes") }
+        }
+        root.addView(saveButton)
         setContentView(ScrollView(this).apply { addView(root) })
     }
 
@@ -107,6 +114,7 @@ class MainActivity : ComponentActivity() {
         val height = heightInput.text.toString().toDoubleOrNull() ?: 10.0
         val colors = colorsInput.text.toString().toIntOrNull() ?: 7
         val spacing = spacingInput.text.toString().toDoubleOrNull() ?: 0.40
+        val includeOutline = outline.isChecked
         if (width !in 1.0..10.0 || height !in 1.0..10.0 || colors !in 2..16 || spacing !in 0.30..0.70) {
             status.text = "Confira: tamanho 1–10 cm, cores 2–16 e espaçamento 0,30–0,70 mm."
             return
@@ -124,17 +132,13 @@ class MainActivity : ComponentActivity() {
                 val module = Python.getInstance().getModule("digitizer")
                 val summary = module.callAttr(
                     "generate", input.absolutePath, pes.absolutePath, png.absolutePath,
-                    width, height, colors, spacing, outline.isChecked
+                    width, height, colors, spacing, includeOutline
                 )
                 runOnUiThread {
                     generatedPes = pes
                     preview.setImageBitmap(BitmapFactory.decodeFile(png.absolutePath))
                     status.text = "Matriz criada! $summary\nToque em Salvar PES para abrir/compartilhar no Artspira."
-                    val save = Button(this).apply {
-                        text = "Salvar arquivo PES"
-                        setOnClickListener { savePes.launch("matriz-magica.pes") }
-                    }
-                    (preview.parent as? LinearLayout)?.addView(save, (preview.parent as LinearLayout).indexOfChild(preview) + 1)
+                    saveButton.isEnabled = true
                     generateButton.isEnabled = true
                 }
             } catch (e: Exception) {
