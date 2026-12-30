@@ -18,9 +18,10 @@ OVERLAP = 2                 # sobreposição sob a cor vizinha (px)
 UNDER_SPACING = 2.2 * PPM
 SATIN_MAX = 4.0 * PPM       # acima disso vira preenchimento
 BEAN_MAX = 1.0 * PPM        # abaixo disso vira ponto corrido triplo
-MIN_AREA = int(1.2 * PPM * PPM)
+# Preserva detalhes pequenos, como brilhos brancos dos olhos e bochechas.
+MIN_AREA = int(0.25 * PPM * PPM)
 MAX_STITCHES = 60_000
-SIMILAR_DE = 10.0           # tons com diferença menor viram uma só linha
+SIMILAR_DE = 4.0            # só une tons realmente quase idênticos
 
 
 def _disk(mm):
@@ -98,13 +99,20 @@ def segment(rgb, fg, color_count):
                      np.float32) / 255
     table = cv2.cvtColor(table, cv2.COLOR_RGB2LAB)[0]
     # cores que caem na mesma linha são unidas
-    chosen = [int(np.argmin(((table - c) ** 2).sum(axis=1))) for c in centers]
-    for n, c in enumerate(centers):
-        light, a, b = c
-        hue = math.degrees(math.atan2(b, a))
-        if 62 < light < 90 and 8 < a < 30 and 15 < b < 48 and 38 < hue < 72:
-            chosen[n] = next(j for j, t in enumerate(threads)
-                             if t.hex_color().lower() == "#ffcccc")
+    # Associa cada grupo a uma linha Brother diferente. Sem isso, pele e
+    # roupa podem cair na mesma linha mesmo quando são cores distintas.
+    costs = np.stack([((table - c) ** 2).sum(axis=1) for c in centers])
+    chosen = [-1] * len(centers)
+    pairs = sorted((float(costs[i, j]), i, j)
+                   for i in range(len(centers)) for j in range(len(threads)))
+    assigned_centers, assigned_threads = set(), set()
+    for _, i, j in pairs:
+        if i not in assigned_centers and j not in assigned_threads:
+            chosen[i] = j
+            assigned_centers.add(i)
+            assigned_threads.add(j)
+        if len(assigned_centers) == len(centers):
+            break
     dist = np.stack([((lab - centers[i]) ** 2).sum(axis=2) for i in range(len(centers))])
     nearest = np.argmin(dist, axis=0)
     # tons muito próximos passam para a linha que cobre a maior área
