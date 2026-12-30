@@ -8,7 +8,7 @@ import pyembroidery
 
 import engine
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 app = FastAPI(title="Matriz Mágica - Engine PES", version=VERSION)
 MAX_PIXELS = 16_000_000
 MAX_UPLOAD_BYTES = 12 * 1024 * 1024
@@ -31,6 +31,7 @@ def digitize(
     height_cm: float = Form(10.0),
     colors: int = Form(7),
     row_spacing_mm: float = Form(0.40),
+    outline: bool = Form(True),
 ):
     if not (1 <= width_cm <= 10 and 1 <= height_cm <= 10):
         raise HTTPException(400, "Use dimensões entre 1 e 10 cm.")
@@ -45,7 +46,7 @@ def digitize(
         img = Image.open(io.BytesIO(raw))
         if img.width * img.height > MAX_PIXELS:
             raise HTTPException(413, "A resolução da imagem é muito alta.")
-        pattern = engine.digitize(img, width_cm, height_cm, colors, row_spacing_mm)
+        pattern = engine.digitize(img, width_cm, height_cm, colors, row_spacing_mm, outline)
         out = io.BytesIO()
         pyembroidery.write_pes(pattern, out)
         return {

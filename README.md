@@ -1,4 +1,4 @@
-# Matriz Mágica 1.0
+# Matriz Mágica 1.1
 
 Cria matrizes PES (bastidor 10 x 10 cm, Brother PE560L) a partir de imagens.
 

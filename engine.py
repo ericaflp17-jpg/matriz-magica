@@ -75,7 +75,6 @@ def segment(rgb, fg, color_count):
     train = lab[fg & flat]
     if len(train) < 500:
         train = data
-    train = train[:: max(1, len(train) // 40000)]
     k = min(color_count, len(np.unique(train.round(), axis=0)))
     cv2.setRNGSeed(7)
     _, _, centers = cv2.kmeans(
@@ -83,12 +82,27 @@ def segment(rgb, fg, color_count):
         (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.5),
         4, cv2.KMEANS_PP_CENTERS)
 
+    # destaques: área viva que nenhum grupo representa bem (ex.: corações)
+    for _ in range(2):
+        resid = np.min([((lab - c) ** 2).sum(axis=2) for c in centers], axis=0)
+        chroma = np.hypot(lab[..., 1], lab[..., 2])
+        odd = (resid > 90) & fg & flat & (chroma > 40) & (lab[..., 0] > 40)
+        odd = cv2.morphologyEx(odd.astype(np.uint8), cv2.MORPH_OPEN, _disk(1.2))
+        if odd.sum() < 15 * PPM * PPM:
+            break
+        centers = np.vstack([centers, np.median(lab[odd > 0], axis=0)]).astype(np.float32)
     threads = pe.EmbThreadPec.get_thread_set()[1:]
     table = np.array([[[t.get_red(), t.get_green(), t.get_blue()] for t in threads]],
                      np.float32) / 255
     table = cv2.cvtColor(table, cv2.COLOR_RGB2LAB)[0]
     # cores que caem na mesma linha são unidas
     chosen = [int(np.argmin(((table - c) ** 2).sum(axis=1))) for c in centers]
+    for n, c in enumerate(centers):
+        light, a, b = c
+        hue = math.degrees(math.atan2(b, a))
+        if 62 < light < 90 and 8 < a < 30 and 15 < b < 48 and 38 < hue < 72:
+            chosen[n] = next(j for j, t in enumerate(threads)
+                             if t.hex_color().lower() == "#ffcccc")
     used = sorted(set(chosen))
     dist = np.stack([((lab - centers[i]) ** 2).sum(axis=2) for i in range(len(centers))])
     nearest = np.argmin(dist, axis=0)
@@ -124,6 +138,7 @@ class Sewer:
         self.pattern = pe.EmbPattern()
         self.pos = None
         self.count = 0
+        self.mask = None
 
     def _add(self, cmd, p):
         self.pattern.add_stitch_absolute(cmd, float(p[0]), float(p[1]))
@@ -141,11 +156,13 @@ class Sewer:
         for t in (p, q, p):
             self._add(pe.STITCH, t)
 
-    def path(self, pts, max_len, link=1.6 * PPM):
+    def path(self, pts, max_len, link=2.5 * PPM):
         """Costura um caminho contínuo; salta (com arremate e corte) se longe."""
         if len(pts) < 2:
             return
         start = np.array(pts[0], float)
+        if self.pos is not None and self._inside(self.pos, start):
+            self.path([self.pos, start], RUN_STITCH, link=float("inf"))
         if self.pos is None or np.linalg.norm(start - self.pos) > link:
             self.end()
             self._add(pe.JUMP, start)
@@ -161,6 +178,14 @@ class Sewer:
                 self._add(pe.STITCH, self.pos + (p - self.pos) * i / steps)
             self.pos = p
         self.last_dir = (np.array(pts[-2], float), np.array(pts[-1], float))
+
+    def _inside(self, a, b):
+        d = np.linalg.norm(b - a)
+        if self.mask is None or not 2.5 * PPM < d < 12 * PPM:
+            return False
+        q = np.rint(a + (b - a) * np.linspace(0, 1, int(d / 3) + 2)[:, None]).astype(int)
+        q = np.clip(q, 0, [self.mask.shape[1] - 1, self.mask.shape[0] - 1])
+        return (self.mask[q[:, 1], q[:, 0]] > 0).mean() > 0.95
 
     def end(self):
         if self.pos is not None:
@@ -258,6 +283,9 @@ def fill_region(sewer, mask, spacing):
     axis = 0.5 * math.atan2(2 * m["mu11"], m["mu20"] - m["mu02"])
     elong = math.hypot(2 * m["mu11"], m["mu20"] - m["mu02"]) / max(1.0, m["mu20"] + m["mu02"])
     angle = axis if elong > 0.2 else math.radians(45)
+    if 2 * cv2.distanceTransform(mask, cv2.DIST_L2, 3).max() < SATIN_MAX:
+        angle = axis + math.pi / 2
+    sewer.mask = cv2.dilate(mask, np.ones((3, 3), np.uint8))
 
     inner = cv2.erode(mask, _disk(1.0))
     inner_polys = _polygons(inner)
@@ -268,6 +296,7 @@ def fill_region(sewer, mask, spacing):
         _sew_sections(sewer, secs, rot, FILL_STITCH, stagger=False)
     secs, rot = _sections(polys, angle, spacing, PULL)
     _sew_sections(sewer, secs, rot, FILL_STITCH * 1.2)
+    sewer.mask = None
 
 
 def _trace(skel):
@@ -336,30 +365,58 @@ def line_region(sewer, mask, spacing):
         sewer.path(centre + normal * side * half, SATIN_MAX + 2 * PULL)
 
 
-def digitize(img, width_cm, height_cm, color_count, spacing_mm):
+def line_art(rgb, fg, skip):
+    """Acha os traços escuros do original (boca, nariz, dedos, contornos)."""
+    light = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)[..., 0]
+    light = cv2.GaussianBlur(light, (0, 0), 1.0)
+    hat = cv2.morphologyEx(light, cv2.MORPH_BLACKHAT, _disk(1.6))
+    inside = cv2.erode(fg.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    edge = fg & ~inside
+    weak = ((hat > 9) & fg & (light < 215)) | (edge & (light < 225))
+    strong = hat > 22
+    n, comp, stats, _ = cv2.connectedComponentsWithStats(weak.astype(np.uint8))
+    keep = np.unique(comp[strong & weak])
+    keep = keep[(keep > 0)]
+    keep = keep[stats[keep, cv2.CC_STAT_AREA] >= int(0.7 * PPM * PPM)]
+    lines = np.isin(comp, keep) & ~skip
+    lines = cv2.morphologyEx(lines.astype(np.uint8) * 255, cv2.MORPH_CLOSE, _disk(0.5))
+    return [p for p in _trace(skeletonize(lines > 0))
+            if np.linalg.norm(np.diff(p, axis=0), axis=1).sum() >= 2.4 * PPM]
+
+
+def outline_thread(rgb, path, threads):
+    """Tom escuro da própria região: rosa no rosa, marrom na pele e no cabelo."""
+    ij = path.astype(int)
+    colour = np.median(rgb[ij[:, 1], ij[:, 0]], axis=0).astype(np.float32) * 0.9
+    table = np.array([[[t.get_red(), t.get_green(), t.get_blue()] for t in threads]],
+                     np.float32) / 255
+    table = cv2.cvtColor(table, cv2.COLOR_RGB2LAB)[0]
+    target = cv2.cvtColor(colour[None, None] / 255, cv2.COLOR_RGB2LAB)[0, 0]
+    return threads[int(np.argmin(((table - target) ** 2).sum(axis=1)))]
+
+
+def digitize(img, width_cm, height_cm, color_count, spacing_mm, outline=True):
     rgb, fg = prepare(img, min(width_cm * 10, HOOP_MM), min(height_cm * 10, HOOP_MM))
     labels, threads = segment(rgb, fg, color_count)
     spacing = spacing_mm * PPM
 
+    dark = lambda i: threads[i].get_red() + threads[i].get_green() + threads[i].get_blue()
     fills, lines = [], []
     for i in range(len(threads)):
         mask = (labels == i).astype(np.uint8) * 255
-        wide = cv2.morphologyEx(mask, cv2.MORPH_OPEN,
-                                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (41, 41)))
-        thin = cv2.subtract(mask, wide)
-        # rebarbas curtas junto a uma área cheia voltam para o preenchimento
-        n, comp, stats, _ = cv2.connectedComponentsWithStats(thin, connectivity=8)
-        dist = cv2.distanceTransform(thin, cv2.DIST_L2, 3)
-        for j in range(1, n):
-            x, y, w, h, area = stats[j]
-            part = comp[y:y + h, x:x + w] == j
-            width = 2 * np.percentile(dist[y:y + h, x:x + w][part], 80)
-            if area < max(MIN_AREA, 3 * width * width):
-                wide[y:y + h, x:x + w][part] = 255
-                thin[y:y + h, x:x + w][part] = 0
-        if thin.any():
-            lines.append((int((thin > 0).sum()), i, thin))
-        n, comp, stats, _ = cv2.connectedComponentsWithStats(wide, connectivity=8)
+        # só as cores escuras viram traço; as claras são preenchidas por inteiro
+        if dark(i) <= 150:
+            wide = cv2.morphologyEx(mask, cv2.MORPH_OPEN, _disk(2.4))
+            thin = cv2.subtract(mask, wide)
+            n, comp, stats, _ = cv2.connectedComponentsWithStats(thin, connectivity=8)
+            for j in range(1, n):
+                if max(stats[j, cv2.CC_STAT_WIDTH], stats[j, cv2.CC_STAT_HEIGHT]) < 4 * PPM:
+                    wide[comp == j] = 255
+                    thin[comp == j] = 0
+            if thin.any():
+                lines.append((int((thin > 0).sum()), i, thin))
+            mask = wide
+        n, comp, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
         for j in range(1, n):
             if stats[j, cv2.CC_STAT_AREA] >= MIN_AREA:
                 fills.append((int(stats[j, cv2.CC_STAT_AREA]), i,
@@ -390,15 +447,33 @@ def digitize(img, width_cm, height_cm, color_count, spacing_mm):
             mask = mask | (under & (later.astype(np.uint8) * 255))
             change(i)
             fill_region(sewer, mask, spacing)
-        # detalhes claros saem junto, sem repetir a troca de cor
-        for _, c, mask in [l for l in lines if l[1] == i and dark(i) > 150]:
-            change(i)
-            line_region(sewer, mask, spacing)
-    # a cor mais escura fica por último: é ela que faz os contornos
-    rest = [l for l in lines if not (l[1] in order and dark(l[1]) > 150)]
-    for _, i, mask in sorted(rest, key=lambda l: -dark(l[1])):
+    for _, i, mask in sorted(lines, key=lambda l: -dark(l[1])):
         change(i)
         line_region(sewer, mask, spacing)
+
+    if outline:
+        skip = np.zeros(fg.shape, bool)
+        for _, _, mask in lines:
+            skip |= cv2.dilate(mask, _disk(1.0)) > 0
+        groups = {}
+        for path in line_art(rgb, fg, skip):
+            t = outline_thread(rgb, path, threads)
+            groups.setdefault(t.hex_color(), (t, []))[1].append(path)
+        total = lambda t: t.get_red() + t.get_green() + t.get_blue()
+        for t, paths in sorted(groups.values(), key=lambda g: -total(g[0])):
+            change(threads.index(t))
+            while paths:
+                if sewer.pos is None:
+                    k, flip = 0, False
+                else:
+                    _, k, flip = min((np.linalg.norm(p[j] - sewer.pos), k, j == -1)
+                                     for k, p in enumerate(paths) for j in (0, -1))
+                p = paths.pop(k)
+                p = cv2.approxPolyDP((p[::-1] if flip else p).astype(np.float32),
+                                     1.2, False).reshape(-1, 2)
+                r = _resample(p, RUN_STITCH, closed=False)
+                # ida, volta e ida: traço firme e visível
+                sewer.path(np.vstack([r, r[::-1][1:], r[1:]]), RUN_STITCH)
     sewer.end()
     if sewer.count < 10:
         raise ValueError("Não foi possível gerar pontos. Tente outra ilustração.")
@@ -422,7 +497,7 @@ def render(pattern):
             idx, prev = idx + 1, None
         elif cmd == pe.STITCH:
             if prev:
-                cv2.line(canvas, prev, p, colors[min(idx, len(colors) - 1)], 3, cv2.LINE_AA)
+                cv2.line(canvas, prev, p, colors[min(idx, len(colors) - 1)], 4, cv2.LINE_AA)
             prev = p
         elif cmd == pe.JUMP:
             prev = p
