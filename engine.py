@@ -19,7 +19,7 @@ UNDER_SPACING = 2.2 * PPM
 SATIN_MAX = 4.0 * PPM       # acima disso vira preenchimento
 BEAN_MAX = 1.0 * PPM        # abaixo disso vira ponto corrido triplo
 # Preserva detalhes pequenos, como brilhos brancos dos olhos e bochechas.
-MIN_AREA = int(0.25 * PPM * PPM)
+MIN_AREA = int(0.50 * PPM * PPM)
 MAX_STITCHES = 60_000
 SIMILAR_DE = 4.0            # só une tons realmente quase idênticos
 
@@ -132,7 +132,7 @@ def segment(rgb, fg, color_count):
     labels = np.searchsorted(used, np.array(chosen))[nearest]
 
     # voto por vizinhança: alisa bordas sem apagar traços
-    votes = np.stack([cv2.GaussianBlur((labels == i).astype(np.float32), (0, 0), 1.6)
+    votes = np.stack([cv2.GaussianBlur((labels == i).astype(np.float32), (0, 0), 1.1)
                       for i in range(len(used))])
     labels = np.where(fg, np.argmax(votes, axis=0), -1).astype(np.int16)
 
@@ -391,7 +391,7 @@ def line_region(sewer, mask, spacing):
 def line_art(rgb, fg, skip):
     """Acha os traços escuros do original (boca, nariz, dedos, contornos)."""
     light = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)[..., 0]
-    light = cv2.GaussianBlur(light, (0, 0), 1.0)
+    light = cv2.GaussianBlur(light, (0, 0), 0.6)
     hat = cv2.morphologyEx(light, cv2.MORPH_BLACKHAT, _disk(1.6))
     inside = cv2.erode(fg.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     edge = fg & ~inside
