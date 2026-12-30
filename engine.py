@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 import pyembroidery as pe
 from PIL import Image, ImageOps
+from skimage.color import deltaE_ciede2000
 from skimage.morphology import skeletonize
 
 PPM = 10                    # pixels por milímetro
@@ -19,6 +20,7 @@ SATIN_MAX = 4.0 * PPM       # acima disso vira preenchimento
 BEAN_MAX = 1.0 * PPM        # abaixo disso vira ponto corrido triplo
 MIN_AREA = int(1.2 * PPM * PPM)
 MAX_STITCHES = 60_000
+SIMILAR_DE = 10.0           # tons com diferença menor viram uma só linha
 
 
 def _disk(mm):
@@ -103,9 +105,22 @@ def segment(rgb, fg, color_count):
         if 62 < light < 90 and 8 < a < 30 and 15 < b < 48 and 38 < hue < 72:
             chosen[n] = next(j for j, t in enumerate(threads)
                              if t.hex_color().lower() == "#ffcccc")
-    used = sorted(set(chosen))
     dist = np.stack([((lab - centers[i]) ** 2).sum(axis=2) for i in range(len(centers))])
     nearest = np.argmin(dist, axis=0)
+    # tons muito próximos passam para a linha que cobre a maior área
+    area = {}
+    for n, t in enumerate(chosen):
+        area[t] = area.get(t, 0) + int(((nearest == n) & fg).sum())
+    keep, swap = [], {}
+    for t in sorted(area, key=lambda t: (-area[t], t)):
+        near = [(float(deltaE_ciede2000(table[t], table[k])), k) for k in keep]
+        diff, k = min(near, default=(float("inf"), None))
+        if diff < SIMILAR_DE:
+            swap[t] = k
+        else:
+            keep.append(t)
+    chosen = [swap.get(t, t) for t in chosen]
+    used = sorted(set(chosen))
     labels = np.searchsorted(used, np.array(chosen))[nearest]
 
     # voto por vizinhança: alisa bordas sem apagar traços
